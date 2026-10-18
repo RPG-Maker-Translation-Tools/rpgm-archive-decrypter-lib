@@ -1,0 +1,21 @@
+## 7.0.0
+
+- **Breaking:** `Decrypter` is removed. Use `decrypt` to read an archive and `encrypt` or `encrypt_to_vec` to write one.
+- **Breaking:** `Engine::VXAce` is now `Engine::Vxace`, and `Engine.VXAce` is now `Engine.Vxace` in JavaScript. Rename it in your code.
+- **Breaking:** The C `rpgmard_encrypt` and `rpgmard_encrypted_buffer_size` functions no longer take a scratch buffer, and the decrypter size and alignment functions are removed.
+- **Breaking:** The C `rpgmard_archive_entry_size` and `rpgmard_archive_entry_align` functions and the `RPGMARD_STATUS_SCRATCH_TOO_SMALL` status are removed.
+- **Breaking:** `ExtractError` and `EncryptError` are now `non_exhaustive`, and `Truncated` and `Corrupt` carry a byte offset. Update matches on them.
+- Added streaming decryption and encryption for Rust, so archives can be read and written without loading them fully into memory.
+- Added `encrypt_to_vec`, which returns a finished archive without sizing a buffer by hand.
+- Added a way to get an engine from a file extension such as `.rgss3a`.
+- Added checks for archive paths that would escape the output folder, such as `..` components or absolute paths.
+- Added an `alloc` feature so `no_std` projects can use `encrypt_to_vec`.
+- Added `rpgmard_status_message` to C, which describes any status code.
+- Added `rpgmard_decrypter_entries_left` to C, which reports how many entries remain.
+- Fixed `encryptArchive` in JavaScript returning a zero-filled buffer for archives over 4 GiB. It now throws.
+- Sped up decrypting and encrypting archives.
+- Archives with more than 1,048,576 entries are now rejected with an error, both when reading and when writing (`EncryptError::TooManyEntries` and `RPGMARD_STATUS_TOO_MANY_ENTRIES`).
+- `path_components` and the examples now say that Shift JIS names must be decoded to UTF-8 first. Splitting the raw bytes put some Japanese file names in the wrong folder.
+- `encryptArchive` in JavaScript consumes the `ArchiveEntry` objects you pass it. Create new ones for each call.
+- `encryptArchive` in JavaScript reserves its output up front and reads each entry in chunks, so large archives use less memory.
+- The minimum supported Rust version is now 1.81, up from 1.77.

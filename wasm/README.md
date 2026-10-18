@@ -17,42 +17,41 @@ function decryptArchive(archiveData: Uint8Array): ArchiveEntry[];
 function encryptArchive(entries: ArchiveEntry[], engine: Engine): Uint8Array;
 ```
 
-Plus the `ArchiveEntry` class (`path` and `data`, both `Uint8Array`) and the `Engine` enum: `Older = 1` for RPG Maker XP/VX (`.rgssad`/`.rgss2a`), `VXAce = 3` for VX Ace (`.rgss3a`). Data is copied in and out, so entries are independent values.
+Plus the `ArchiveEntry` class (`path` and `data`, both `Uint8Array`s owned by JS, reading them copies nothing) and the `Engine` enum: `Older = 1` for RPG Maker XP/VX (`.rgssad`/`.rgss2a`), `Vxace = 3` for VX Ace (`.rgss3a`). `engineFromExtension` maps a file extension to an engine (or `undefined`), and `isSafeEntryPath` checks that an entry path is safe to join onto an output directory, but it doesn't reject Windows device names such as `CON`. Pass it UTF-8: decode Shift JIS names first, because the byte `\` (0x5C) can end a Shift JIS character. Data is copied in and out, so entries are independent values. `encryptArchive` consumes the `ArchiveEntry` objects you pass it, so create new ones for each call. `decryptArchive` throws on a malformed archive and `encryptArchive` throws if the archive is 4 GiB or more or has more than 1,048,576 entries. Running out of memory traps the module instead of throwing.
 
 ## Usage
 
-```ts
-import init, { decryptArchive, Engine } from "rpgmard-wasm";
-
-await init(); // instantiates the wasm module - do this once, before first use
-
-const archiveData = new Uint8Array(await Deno.readFile("Game.rgss3a"));
-
-for (const entry of decryptArchive(archiveData)) {
-    console.log(new TextDecoder().decode(entry.path));
-}
-```
-
-Packing entries back into an archive:
-
-```ts
-import init, { encryptArchive, ArchiveEntry, Engine } from "rpgmard-wasm";
-
-await init();
-
-const entries = [new ArchiveEntry(new TextEncoder().encode("Data/Scripts.rvdata2"), scriptBytes)];
-const archiveData = encryptArchive(entries, Engine.VXAce);
-```
-
-Under Node/Bun, pass the `.wasm` bytes to `init()` explicitly:
+The examples import from `rpgmard-wasm`. After a build, point that import at the `pkg/` directory.
 
 ```ts
 import { readFile } from "node:fs/promises";
-import init, { decryptArchive } from "rpgmard-wasm";
+import init, { decryptArchive, Engine } from "rpgmard-wasm";
 
-await init(
-  await readFile(new URL("./rpgmard_wasm_bg.wasm", import.meta.resolve("rpgmard-wasm"))),
-);
+await init({
+  module_or_path: await readFile(
+    new URL("./rpgmard_wasm_bg.wasm", import.meta.resolve("rpgmard-wasm")),
+  ),
+}); // do this once, before first use
+
+const archiveData = new Uint8Array(await readFile("Game.rgss3a"));
+
+for (const entry of decryptArchive(archiveData)) {
+  console.log(new TextDecoder().decode(entry.path)); // paths use a backslash as the separator, and may not be UTF-8
+}
+```
+
+Packing entries back into an archive, after `init` as above:
+
+```ts
+import { ArchiveEntry, Engine, encryptArchive } from "rpgmard-wasm";
+
+const entries = [
+  new ArchiveEntry(
+    new TextEncoder().encode("Data\\Scripts.rvdata2"),
+    scriptBytes,
+  ),
+];
+const archiveData = encryptArchive(entries, Engine.Vxace);
 ```
 
 ## Build from source

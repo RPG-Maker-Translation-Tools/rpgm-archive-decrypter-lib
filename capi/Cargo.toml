@@ -20,13 +20,12 @@ name = "rpgmard"
 
 [lib]
 name = "rpgmard"
-crate-type = ["cdylib", "staticlib"]
+crate-type = ["cdylib", "staticlib", "rlib"]
 doctest = false
 
 [features]
 default = ["std"]
 std = ["rpgmad-lib/std"]
-capi = []
 
 [dependencies]
 rpgmad-lib = { path = "..", default-features = false }

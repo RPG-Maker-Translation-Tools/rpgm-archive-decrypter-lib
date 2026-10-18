@@ -6,18 +6,20 @@ C bindings for `rpgmad-lib`.
 
 ```bash
 cargo install cargo-c
-cargo cinstall --release --prefix=/usr/local
+cargo cinstall -p rpgmard-capi --release --prefix=/usr/local
 ```
 
 Installs `librpgmard` (shared and static), `rpgmard/rpgmard.h` and a `pkg-config` file. The header documents every function.
 
 ## Usage
 
-The library never allocates, on either side of the boundary. Every fallible function returns an `RpgmardStatus` (`RPGMARD_STATUS_OK` on success).
+The library never allocates. Fallible functions return an `RpgmardStatus` (`RPGMARD_STATUS_OK` on success).
 
-Decrypting: initialize a `RpgmardDecrypter`, `start` it on the archive data, then pull entries one at a time. Entry paths and data point into the archive buffer.
+Decrypting: init a `RpgmardDecrypter` (a plain stack struct), `start` it on the archive data, then pull entries one at a time. Entry paths and data point into the archive buffer.
 
 ```c
+#include <stdio.h>
+#include <stdlib.h>
 #include <rpgmard/rpgmard.h>
 
 RpgmardDecrypter decrypter;
@@ -25,7 +27,7 @@ rpgmard_decrypter_init(&decrypter);
 
 RpgmardStatus status = rpgmard_decrypter_start(&decrypter, archive_data, archive_data_len);
 if (status != RPGMARD_STATUS_OK) {
-    // handle error
+    fprintf(stderr, "%s\n", rpgmard_status_message(status));
 }
 
 RpgmardArchiveEntry entry;
@@ -34,7 +36,13 @@ while (rpgmard_decrypter_next_entry(&decrypter, &entry)) {
 }
 ```
 
-Encrypting needs staging storage for the entries, which the library has no allocator to provide: pass a `scratch` buffer of `entries_len * rpgmard_archive_entry_size()` bytes, aligned to `rpgmard_archive_entry_align()`. It is only used for the duration of each call.
+`rpgmard_decrypter_start` decrypts `archive_data` in place, so don't start the same buffer again. `rpgmard_decrypter_entries_left` returns how many entries remain.
+
+RPG Maker stores paths with a backslash as the separator, and they are untrusted: reject `..`, absolute paths and drive letters before joining them onto a directory.
+
+`engine` arguments are plain `uint32_t` values (`RPGMARD_ENGINE_OLDER` or `RPGMARD_ENGINE_VXACE`); anything else returns `RPGMARD_STATUS_INVALID_ENGINE` (0 from `rpgmard_encrypted_buffer_size`). `rpgmard_engine_from_extension` maps an extension such as `rgss3a` to an engine value, or returns 0. `rpgmard_entry_path_is_safe` checks a path before it is written to disk, but it doesn't reject Windows device names such as `CON`. Pass it UTF-8: decode Shift JIS names first, because the byte `\` (0x5C) can end a Shift JIS character. Empty files may use a `NULL` pointer with a length of 0.
+
+Encrypting: ask for the buffer size, allocate it, then encrypt.
 
 ```c
 RpgmardArchiveEntry entries[] = {
@@ -42,15 +50,13 @@ RpgmardArchiveEntry entries[] = {
 };
 size_t entries_len = 1;
 
-uint8_t scratch[entries_len * rpgmard_archive_entry_size()]
-    __attribute__((aligned(16))); /* or however your compiler spells rpgmard_archive_entry_align() */
-
-size_t buffer_len = rpgmard_encrypted_buffer_size(entries, entries_len, RPGMARD_ENGINE_VXACE, scratch, sizeof(scratch));
+size_t buffer_len = rpgmard_encrypted_buffer_size(entries, entries_len, RPGMARD_ENGINE_VXACE);
 uint8_t* buffer = malloc(buffer_len);
 
-RpgmardStatus status =
-    rpgmard_encrypt(entries, entries_len, RPGMARD_ENGINE_VXACE, scratch, sizeof(scratch), buffer, buffer_len);
+RpgmardStatus status = rpgmard_encrypt(entries, entries_len, RPGMARD_ENGINE_VXACE, buffer, buffer_len);
 ```
+
+`rpgmard_encrypted_buffer_size` returns `SIZE_MAX` for an archive that can't be written at all. `malloc` fails for that size, so check for `SIZE_MAX` before you allocate. Passing a buffer anyway, `rpgmard_encrypt` fails with `RPGMARD_STATUS_TOO_LARGE` or `RPGMARD_STATUS_TOO_MANY_ENTRIES`.
 
 ## `no_std`
 

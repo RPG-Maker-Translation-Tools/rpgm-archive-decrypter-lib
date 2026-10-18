@@ -14,3 +14,7 @@ sys_includes = ["stdbool.h", "stddef.h", "stdint.h"]
 [enum]
 rename_variants = "ScreamingSnakeCase"
 prefix_with_name = true
+
+[export]
+# Not referenced by any signature (functions take a plain `uint32_t`), but callers need its values.
+include = ["RpgmardEngine"]

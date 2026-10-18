@@ -7,10 +7,6 @@ edition = "2021"
 [package.metadata]
 cargo-fuzz = true
 
-[dependencies]
-libfuzzer-sys = "0.4"
-rpgmad-lib = { path = ".." }
-
 [workspace]
 
 [[bin]]
@@ -27,3 +23,21 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "differential"
+path = "fuzz_targets/differential.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "capi"
+path = "fuzz_targets/capi.rs"
+test = false
+doc = false
+bench = false
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+rpgmad-lib = { path = "..", features = ["alloc", "std", "serde"] }
+rpgmard-capi = { path = "../capi", features = ["std"] }

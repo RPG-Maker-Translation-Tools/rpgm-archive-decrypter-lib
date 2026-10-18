@@ -12,15 +12,21 @@ documentation = "https://docs.rs/rpgmad-lib"
 license.workspace = true
 keywords = ["rpgmaker", "rgss", "archive", "decrypt", "encrypt"]
 categories = ["encoding", "game-development"]
-exclude = ["/.gitignore", "/.gitattributes", "/rustfmt.toml", "/tests"]
+exclude = [
+    "/.gitignore",
+    "/.gitattributes",
+    "/.github",
+    "/rustfmt.toml",
+    "/tests",
+]
 
 [workspace]
 members = ["capi", "wasm"]
 
 [workspace.package]
-version = "6.0.0"
+version = "7.0.0"
 edition = "2021"
-rust-version = "1.77.0"
+rust-version = "1.81.0"
 authors = ["savannstm <savannstm@gmail.com>"]
 description = "Library for decrypting/encrypting RPG Maker `rgss` archives."
 license = "WTFPL"
@@ -29,13 +35,24 @@ homepage = "https://crates.io/crates/rpgmad-lib"
 
 [features]
 default = ["std"]
-std = ["thiserror/std"]
+alloc = []
+std = ["alloc", "thiserror/std", "serde?/std"]
 serde = ["dep:serde"]
 
 [dependencies]
-serde = { version = "1.0.229", features = ["derive"], optional = true }
-strum_macros = "0.28.0"
+serde = { version = "1.0.229", default-features = false, features = [
+    "derive",
+], optional = true }
 thiserror = { version = "2.0.21", default-features = false, features = [] }
 
 [dev-dependencies]
-marshal-rs = "3.4.0"
+encoding_rs = "0.8.42"
+marshal-rs = "4.0.0"
+proptest = "1.12.0"
+
+# The `no_std` C build needs abort-on-panic, and the panic handler in capi/src/lib.rs aborts anyway.
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
