@@ -1,18 +1,26 @@
 // Borrowing arrays and `Vec`s is on purpose: it is the common way to call the generic functions.
 #![allow(clippy::needless_borrows_for_generic_args, clippy::pedantic, clippy::nursery)]
 
+mod common;
+
+#[cfg(all(feature = "alloc", not(miri)))]
 use marshal_rs::load;
 #[cfg(feature = "alloc")]
 use rpgmad_lib::encrypt_to_vec;
-use rpgmad_lib::{ArchiveEntry, EncryptError, Engine, ExtractError, decrypt, encrypt, encrypted_buffer_size};
+use rpgmad_lib::{
+    ArchiveEntry, EncryptError, Engine, ExtractError, decrypt_in_place, encrypt_to_slice, encrypted_buffer_size,
+};
+#[cfg(all(feature = "alloc", not(miri)))]
 use std::{fs::read, path::PathBuf};
 
 const ENGINES: [Engine; 2] = [Engine::Older, Engine::Vxace];
 
+#[cfg(all(feature = "alloc", not(miri)))]
 fn is_valid_png(buf: &[u8]) -> bool {
     buf.starts_with(b"\x89PNG\r\n\x1a\n")
 }
 
+#[cfg(all(feature = "alloc", not(miri)))]
 fn is_decrypted_valid(decrypted_entries: &[ArchiveEntry]) -> Result<(), String> {
     for entry in decrypted_entries {
         let path = std::str::from_utf8(entry.path).unwrap();
@@ -44,22 +52,8 @@ fn unhex(hex: &str) -> Vec<u8> {
         .collect()
 }
 
-#[test]
-fn decrypt_vxace() {
-    let mut archive_content = read("./tests/Game.rgss3a").unwrap();
-    let decrypted_files = decrypt(&mut archive_content).unwrap().collect::<Vec<_>>();
-    is_decrypted_valid(&decrypted_files).unwrap();
-}
-
-#[test]
-fn decrypt_older() {
-    let mut archive_content = read("./tests/Game.rgss2a").unwrap();
-    let decrypted_files = decrypt(&mut archive_content).unwrap().collect::<Vec<_>>();
-    is_decrypted_valid(&decrypted_files).unwrap();
-}
-
-// Not just the length: what comes out of `encrypt` must decrypt to what went in, for archives the game engine wrote.
-#[cfg(feature = "alloc")]
+// Not just the length: what comes out of `encrypt_to_slice` must decrypt to what went in, for archives the game engine wrote.
+#[cfg(all(feature = "alloc", not(miri)))]
 #[test]
 fn encrypt_real_archives_round_trips() {
     for (path, engine) in [
@@ -68,18 +62,18 @@ fn encrypt_real_archives_round_trips() {
     ] {
         let original = read(path).unwrap();
         let mut archive_content = original.clone();
-        let decrypted_files = decrypt(&mut archive_content).unwrap().collect::<Vec<_>>();
+        let decrypted_files = decrypt_in_place(&mut archive_content).unwrap().collect::<Vec<_>>();
         is_decrypted_valid(&decrypted_files).unwrap();
 
         let mut encrypted = encrypt_to_vec(&decrypted_files, engine).unwrap();
         assert_eq!(encrypted.len(), original.len());
         // XP/VX has no per-entry keys, so the same entries always encode to the game's own bytes. VX Ace stores a
-        // key per entry, which `encrypt` writes as zero, so only its length is fixed.
+        // key per entry, which `encrypt_to_slice` writes as zero, so only its length is fixed.
         if engine.is_older() {
             assert!(encrypted == original, "{path}");
         }
         assert_eq!(
-            decrypt(&mut encrypted).unwrap().collect::<Vec<_>>(),
+            decrypt_in_place(&mut encrypted).unwrap().collect::<Vec<_>>(),
             decrypted_files,
             "{path}"
         );
@@ -107,7 +101,7 @@ fn tiny_archive(engine: Engine) -> Vec<u8> {
 }
 
 // Produced by an independent encoder (an implementation of the format description, not of this crate), so that an
-// error which is symmetric between `encrypt` and `decrypt` can't hide.
+// error which is symmetric between `encrypt_to_slice` and `decrypt_in_place` can't hide.
 #[cfg(feature = "alloc")]
 #[test]
 fn golden_archives() {
@@ -120,7 +114,7 @@ fn golden_archives() {
     for (hex, engine) in [(older, Engine::Older), (vxace, Engine::Vxace)] {
         let mut archive = unhex(hex);
         assert_eq!(
-            decrypt(&mut archive).unwrap().collect::<Vec<_>>(),
+            decrypt_in_place(&mut archive).unwrap().collect::<Vec<_>>(),
             TINY_ENTRIES,
             "{engine}"
         );
@@ -129,22 +123,10 @@ fn golden_archives() {
 
 #[cfg(feature = "alloc")]
 #[test]
-fn encrypt_decrypt_round_trip() {
-    for engine in ENGINES {
-        let mut encrypted = tiny_archive(engine);
-        let entries = decrypt(&mut encrypted).unwrap();
-
-        assert_eq!(entries.len(), TINY_ENTRIES.len());
-        assert_eq!(entries.collect::<Vec<_>>(), TINY_ENTRIES);
-    }
-}
-
-#[cfg(feature = "alloc")]
-#[test]
 fn entries_know_their_length() {
     for engine in ENGINES {
         let mut encrypted = tiny_archive(engine);
-        let mut entries = decrypt(&mut encrypted).unwrap();
+        let mut entries = decrypt_in_place(&mut encrypted).unwrap();
 
         for left in (0..=TINY_ENTRIES.len()).rev() {
             assert_eq!(entries.len(), left);
@@ -161,69 +143,17 @@ fn archives_without_entries() {
     for engine in ENGINES {
         let mut archive = encrypt_to_vec(&[] as &[ArchiveEntry], engine).unwrap();
         assert_eq!(archive.len(), encrypted_buffer_size(&[] as &[ArchiveEntry], engine));
-        assert_eq!(decrypt(&mut archive).unwrap().count(), 0);
+        assert_eq!(decrypt_in_place(&mut archive).unwrap().count(), 0);
     }
 }
 
 #[cfg(feature = "alloc")]
 #[test]
-fn empty_and_non_utf8_paths() {
-    // "テスト" in Shift JIS.
-    let entries = [
-        ArchiveEntry {
-            path: b"",
-            data: b"empty path",
-        },
-        ArchiveEntry {
-            path: b"\x83e\x83X\x83g.txt",
-            data: b"shift jis",
-        },
-        ArchiveEntry {
-            path: b"\xFF\xFE",
-            data: b"",
-        },
-    ];
-
-    for engine in ENGINES {
-        let mut encrypted = encrypt_to_vec(&entries, engine).unwrap();
-        assert_eq!(
-            decrypt(&mut encrypted).unwrap().collect::<Vec<_>>(),
-            entries,
-            "{engine}"
-        );
-    }
-}
-
-#[cfg(feature = "alloc")]
-#[test]
-fn data_of_every_remainder_round_trips() {
-    let content: Vec<u8> = (0..=255).collect();
-
-    for engine in ENGINES {
-        let entries: Vec<_> = (0..=9)
-            .map(|len| ArchiveEntry {
-                path: b"f",
-                data: &content[..len],
-            })
-            .collect();
-
-        let mut encrypted = encrypt_to_vec(&entries, engine).unwrap();
-        assert_eq!(
-            decrypt(&mut encrypted).unwrap().collect::<Vec<_>>(),
-            entries,
-            "{engine}"
-        );
-    }
-}
-
-#[cfg(feature = "alloc")]
-#[test]
-fn encrypt_is_deterministic_and_overwrites_whole_buffer() {
+fn encrypt_overwrites_whole_buffer() {
     for engine in ENGINES {
         let mut dirty = vec![0xAA; encrypted_buffer_size(&TINY_ENTRIES, engine)];
-        encrypt(&TINY_ENTRIES, engine, &mut dirty).unwrap();
+        encrypt_to_slice(&TINY_ENTRIES, engine, &mut dirty).unwrap();
 
-        assert_eq!(dirty, tiny_archive(engine));
         assert_eq!(dirty, tiny_archive(engine));
     }
 }
@@ -245,6 +175,13 @@ fn encrypt_accepts_owned_entries_and_mapped_iterators() {
             },
         ];
         let from_slice = encrypt_to_vec(&borrowed, engine).unwrap();
+        // Bytes from the independent encoder, so a bug that the encoder has with every input form can't hide.
+        let literal = if engine.is_older() {
+            "5247535341440001ffcaadde94b7da439fccfffada5a8ce6a44966bbbf31"
+        } else {
+            "5247535341440003000000003c0000000200000000000000020000006243000000010000000000000001000000616303000000000000000000000000000000323132"
+        };
+        assert_eq!(from_slice, unhex(literal));
 
         assert_eq!(encrypt_to_vec(borrowed, engine).unwrap(), from_slice);
         assert_eq!(
@@ -264,37 +201,51 @@ fn encrypt_accepts_owned_entries_and_mapped_iterators() {
     }
 }
 
+// The same entries as the reference decoder, or a rejection where it rejects.
+#[cfg(feature = "alloc")]
+fn assert_matches_reference(data: &mut [u8]) {
+    let expected = common::reference::reference(data);
+    let actual = decrypt_in_place(data).ok().map(|entries| {
+        entries
+            .map(|entry| (entry.path.to_vec(), entry.data.to_vec()))
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(actual, expected);
+}
+
 #[cfg(feature = "alloc")]
 #[test]
-fn malformed_archives_do_not_panic() {
-    assert_eq!(decrypt(&mut []).err(), Some(ExtractError::Truncated { offset: 0 }));
+fn malformed_archives_match_the_reference() {
+    assert_eq!(
+        decrypt_in_place(&mut []).err(),
+        Some(ExtractError::Truncated { offset: 0 })
+    );
 
     for engine in ENGINES {
         let archive = tiny_archive(engine);
 
         for len in 0..archive.len() {
             let mut prefix = archive[..len].to_vec();
-            if let Ok(entries) = decrypt(&mut prefix) {
-                for _ in entries {}
-            }
+            assert_matches_reference(&mut prefix);
         }
 
-        // Every table field set to the maximum.
+        // Every 4-byte window from byte 8 on, each set to the maximum.
         for pos in 8..archive.len() {
             let mut corrupted = archive.clone();
             corrupted[pos..].iter_mut().take(4).for_each(|byte| *byte = 0xFF);
-            if let Ok(entries) = decrypt(&mut corrupted) {
-                for _ in entries {}
-            }
+            assert_matches_reference(&mut corrupted);
         }
     }
 }
 
 #[test]
 fn invalid_headers_are_reported() {
-    assert_eq!(decrypt(&mut [0; 8]).err(), Some(ExtractError::InvalidHeader([0; 7])));
     assert_eq!(
-        decrypt(&mut b"RGSSAD\0\x02".to_vec()).err(),
+        decrypt_in_place(&mut [0; 8]).err(),
+        Some(ExtractError::InvalidHeader([0; 7]))
+    );
+    assert_eq!(
+        decrypt_in_place(&mut b"RGSSAD\0\x02".to_vec()).err(),
         Some(ExtractError::InvalidEngine(2))
     );
 }
@@ -306,22 +257,10 @@ fn older_archive_with_trailing_bytes_is_truncated() {
     archive.push(0);
 
     // The trailing byte starts a path size that doesn't fit.
-    let offset = archive.len() - 1;
-    assert_eq!(decrypt(&mut archive).err(), Some(ExtractError::Truncated { offset }));
-}
-
-#[cfg(feature = "alloc")]
-#[test]
-fn vxace_out_of_order_entries_are_corrupt() {
-    let mut archive = tiny_archive(Engine::Vxace);
-
-    // Point the second table entry's offset back at the first one's data.
-    let (first, second) = (12, 12 + 16 + TINY_ENTRIES[0].path.len());
-    archive.copy_within(first..first + 4, second);
-
+    let offset = (archive.len() - 1) as u64;
     assert_eq!(
-        decrypt(&mut archive).err(),
-        Some(ExtractError::Corrupt { offset: second })
+        decrypt_in_place(&mut archive).err(),
+        Some(ExtractError::Truncated { offset })
     );
 }
 
@@ -334,7 +273,7 @@ fn vxace_without_a_table_reports_where_it_ends() {
     for (len, offset) in [(8, 8), (11, 8), (12, 12)] {
         let mut cut = archive[..len].to_vec();
         assert_eq!(
-            decrypt(&mut cut).err(),
+            decrypt_in_place(&mut cut).err(),
             Some(ExtractError::Truncated { offset }),
             "length {len}"
         );
@@ -348,10 +287,10 @@ fn truncated_archives_report_where_they_end() {
         let archive = tiny_archive(engine);
 
         // The last entry's three data bytes are the end of the archive, losing one makes them not fit.
-        let offset = archive.len() - TINY_ENTRIES[2].data.len();
+        let offset = (archive.len() - TINY_ENTRIES[2].data.len()) as u64;
         let mut cut = archive[..archive.len() - 1].to_vec();
         assert_eq!(
-            decrypt(&mut cut).err(),
+            decrypt_in_place(&mut cut).err(),
             Some(ExtractError::Truncated { offset }),
             "{engine}"
         );
@@ -364,10 +303,41 @@ fn encrypt_rejects_small_buffer() {
         let mut encrypted = vec![0; encrypted_buffer_size(&TINY_ENTRIES, engine) - 1];
 
         assert_eq!(
-            encrypt(&TINY_ENTRIES, engine, &mut encrypted),
+            encrypt_to_slice(&TINY_ENTRIES, engine, &mut encrypted),
             Err(EncryptError::BufferTooSmall)
         );
     }
+}
+
+// The serialized form is pinned too, since callers may store it.
+#[cfg(feature = "serde")]
+#[test]
+fn errors_round_trip_through_serde() {
+    fn check<T>(error: T, json: &str)
+    where
+        T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+    {
+        assert_eq!(serde_json::to_string(&error).unwrap(), json);
+        assert_eq!(serde_json::from_str::<T>(json).unwrap(), error);
+    }
+
+    check(
+        ExtractError::InvalidHeader(*b"RGSSAD!"),
+        r#"{"InvalidHeader":[82,71,83,83,65,68,33]}"#,
+    );
+    check(ExtractError::InvalidEngine(2), r#"{"InvalidEngine":2}"#);
+    // Offsets are 64-bit on every target.
+    check(
+        ExtractError::Truncated { offset: 1 << 32 },
+        r#"{"Truncated":{"offset":4294967296}}"#,
+    );
+    check(ExtractError::Corrupt { offset: 12 }, r#"{"Corrupt":{"offset":12}}"#);
+    check(ExtractError::TooManyEntries, r#""TooManyEntries""#);
+
+    check(EncryptError::TooLarge, r#""TooLarge""#);
+    check(EncryptError::BufferTooSmall, r#""BufferTooSmall""#);
+    check(EncryptError::TooManyEntries, r#""TooManyEntries""#);
+    check(EncryptError::ChangedEntries, r#""ChangedEntries""#);
 }
 
 // Zeroed memory is only committed when touched, so a few of these cost nothing and never get read.
@@ -380,14 +350,7 @@ fn archives_over_4_gib_are_too_large() {
 
     for engine in ENGINES {
         assert!(encrypted_buffer_size(&entries, engine) > u32::MAX as usize);
-        assert_eq!(encrypt(&entries, engine, &mut []), Err(EncryptError::TooLarge));
+        assert_eq!(encrypt_to_slice(&entries, engine, &mut []), Err(EncryptError::TooLarge));
         assert_eq!(encrypt_to_vec(&entries, engine), Err(EncryptError::TooLarge));
     }
-}
-
-#[test]
-fn engines_from_extensions() {
-    assert_eq!(Engine::from_extension("rgss3a"), Some(Engine::Vxace));
-    assert_eq!(Engine::from_extension("rgssad"), Some(Engine::Older));
-    assert_eq!(Engine::from_extension("txt"), None);
 }

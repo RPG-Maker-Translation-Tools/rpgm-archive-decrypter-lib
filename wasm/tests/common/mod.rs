@@ -20,7 +20,7 @@ fn round_trip() {
         ];
 
         let archive = encrypt_archive(entries, engine).ok().unwrap();
-        let decrypted = decrypt_archive(archive).ok().unwrap();
+        let decrypted = decrypt_archive(&archive).ok().unwrap();
 
         assert_eq!(decrypted.len(), 2);
         assert_eq!(bytes(&decrypted[0].path), b"Data\\a.rvdata2");
@@ -36,12 +36,24 @@ fn real_archives_decrypt_to_safe_paths() {
         include_bytes!("../../../tests/Game.rgss3a").to_vec(),
         include_bytes!("../../../tests/Game.rgss2a").to_vec(),
     ] {
-        let entries = decrypt_archive(archive).ok().unwrap();
+        // The bindings must hand out exactly what the library decrypts. Both decrypt in place, so each gets a copy.
+        let mut copy = archive.clone();
+        let expected: Vec<_> = rpgmad_lib::decrypt_in_place(&mut copy)
+            .unwrap()
+            .map(|entry| (entry.path.to_vec(), entry.data.to_vec()))
+            .collect();
+
+        let entries = decrypt_archive(&Uint8Array::from(archive.as_slice())).ok().unwrap();
         assert!(!entries.is_empty());
 
         for entry in &entries {
             assert!(is_safe_entry_path(&bytes(&entry.path)));
         }
+        let found: Vec<_> = entries
+            .iter()
+            .map(|entry| (bytes(&entry.path), bytes(&entry.data)))
+            .collect();
+        assert!(found == expected);
     }
 }
 
@@ -58,8 +70,87 @@ fn engine_extensions_and_path_safety() {
 #[wasm_bindgen_test]
 fn malformed_archives_throw() {
     for archive in [vec![], vec![0; 8], b"RGSSAD\0\x02".to_vec(), b"RGSSAD\0\x03".to_vec()] {
-        let error: JsValue = decrypt_archive(archive).err().unwrap().into();
+        // The message is the library's own error text for the same bytes.
+        let expected = rpgmad_lib::decrypt_in_place(&mut archive.clone())
+            .err()
+            .unwrap()
+            .to_string();
+
+        let error: JsValue = decrypt_archive(&Uint8Array::from(archive.as_slice()))
+            .err()
+            .unwrap()
+            .into();
         let error = error.dyn_into::<js_sys::Error>().unwrap();
-        assert!(!String::from(error.message()).is_empty());
+        assert_eq!(String::from(error.message()), expected);
+    }
+}
+
+#[wasm_bindgen_test]
+fn synchronous_stream_callbacks() {
+    use js_sys::{Array, Function};
+    use rpgmard_wasm::{StreamEntry, decrypt_archive_stream, encrypt_archive_stream};
+
+    let make_reader = Function::new_with_args(
+        "bytes",
+        "let pos = 0; return max => { const chunk = bytes.subarray(pos, pos + Math.min(3, max)); pos += chunk.length; \
+         return chunk; }",
+    );
+    let reader = |bytes: &Uint8Array| {
+        make_reader
+            .call1(&JsValue::UNDEFINED, bytes)
+            .unwrap()
+            .unchecked_into::<Function>()
+    };
+    let make_writer = Function::new_with_args(
+        "out",
+        "return bytes => { const n = Math.min(2, bytes.length); out.push(...bytes.subarray(0, n)); return n; }",
+    );
+    let writer = |out: &Array| {
+        make_writer
+            .call1(&JsValue::UNDEFINED, out)
+            .unwrap()
+            .unchecked_into::<Function>()
+    };
+    for engine in [Engine::Older, Engine::Vxace] {
+        let plain = Uint8Array::from(&b"plaintext"[..]);
+        let name = Uint8Array::from(&b"p"[..]);
+        let entry = || StreamEntry::new(&name, 9.0, reader(&plain)).unwrap();
+        let encoded = Array::new();
+        encrypt_archive_stream(vec![entry(), entry()], engine, &writer(&encoded)).unwrap();
+        let archive = Uint8Array::new(&encoded);
+        let decoded = Array::new();
+        let visit: Function = Function::new_with_args(
+            "write",
+            "let i = 0; return (path, size) => { if (path[0] !== 112 || size !== 9) throw Error('metadata'); return \
+             i++ === 0 ? null : write; }",
+        )
+        .call1(&JsValue::UNDEFINED, &writer(&decoded))
+        .unwrap()
+        .unchecked_into();
+        decrypt_archive_stream(&reader(&archive), &visit).unwrap();
+        assert_eq!(Uint8Array::new(&decoded).to_vec(), plain.to_vec());
+
+        let throwing = Function::new_no_args("throw 42");
+        assert_eq!(
+            encrypt_archive_stream(vec![entry()], engine, &throwing)
+                .unwrap_err()
+                .as_f64(),
+            Some(42.0)
+        );
+        let throwing_visit = Function::new_no_args("return () => { throw 42; }");
+        assert_eq!(
+            decrypt_archive_stream(&reader(&archive), &throwing_visit)
+                .unwrap_err()
+                .as_f64(),
+            Some(42.0)
+        );
+        assert!(encrypt_archive_stream(vec![entry()], engine, &Function::new_no_args("return 0")).is_err());
+        assert!(
+            decrypt_archive_stream(
+                &Function::new_with_args("max", "return new Uint8Array(max + 1)"),
+                &visit
+            )
+            .is_err()
+        );
     }
 }

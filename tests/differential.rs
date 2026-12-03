@@ -2,8 +2,6 @@
 //! the format description, on valid archives, damaged ones and arbitrary bytes.
 mod common;
 
-#[cfg(feature = "std")]
-use common::reference::Trickle;
 use common::reference::{Entries, reference, reference_encode};
 use proptest::{
     collection::vec,
@@ -13,13 +11,9 @@ use proptest::{
 };
 #[cfg(feature = "alloc")]
 use rpgmad_lib::ArchiveEntry;
-#[cfg(feature = "std")]
-use rpgmad_lib::decrypt_from_reader;
 #[cfg(feature = "alloc")]
 use rpgmad_lib::encrypt_to_vec;
-use rpgmad_lib::{Engine, decrypt};
-#[cfg(feature = "std")]
-use std::io::{Cursor, Read};
+use rpgmad_lib::{Engine, decrypt_in_place};
 
 // The engine and the number the reference writes for it.
 fn engine_and_id(index: usize) -> (Engine, u8) {
@@ -36,28 +30,9 @@ fn entries() -> impl Strategy<Value = Entries> {
 
 fn decode_in_memory(data: &[u8]) -> Option<Entries> {
     let mut buffer = data.to_vec();
-    decrypt(&mut buffer).ok().map(|entries| {
+    decrypt_in_place(&mut buffer).ok().map(|entries| {
         entries
             .map(|entry| (entry.path.to_vec(), entry.data.to_vec()))
-            .collect()
-    })
-}
-
-#[cfg(feature = "std")]
-fn decode_streamed(data: &[u8]) -> Option<Entries> {
-    let source = Trickle {
-        inner: Cursor::new(data),
-        seed: usize::from(data.last().copied().unwrap_or(0)),
-        reads: 0,
-    };
-    decrypt_from_reader(source).ok().map(|mut archive| {
-        (0..archive.entry_count())
-            .map(|index| {
-                let path = archive.path(index).to_vec();
-                let mut content = Vec::new();
-                archive.read_entry(index).unwrap().read_to_end(&mut content).unwrap();
-                (path, content)
-            })
             .collect()
     })
 }
@@ -67,7 +42,21 @@ fn check_decoders(data: &[u8]) -> Result<(), TestCaseError> {
     let expected = reference(data);
     prop_assert_eq!(decode_in_memory(data), expected.clone());
     #[cfg(feature = "std")]
-    prop_assert_eq!(decode_streamed(data), expected);
+    {
+        let mut input = common::reference::Trickle {
+            inner: data,
+            reads: 0,
+            seed: data.len(),
+        };
+        let mut entries = Vec::new();
+        let result = rpgmad_lib::decrypt_alloc(&mut input, |path, _, reader| {
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(reader, &mut bytes)?;
+            entries.push((path.to_vec(), bytes));
+            Ok::<_, std::io::Error>(())
+        });
+        prop_assert_eq!(result.ok().map(|()| entries), expected);
+    }
     Ok(())
 }
 
@@ -82,7 +71,11 @@ proptest! {
         let borrowed: Vec<ArchiveEntry> = entries.iter().map(|(path, data)| ArchiveEntry { path, data }).collect();
 
         let encoded = encrypt_to_vec(&borrowed, engine).unwrap();
-        prop_assert!(encoded == reference_encode(&entries, id));
+        let expected = reference_encode(&entries, id);
+        prop_assert_eq!(encoded, &expected[..]);
+        let mut streamed = Vec::new();
+        rpgmad_lib::encrypt(&borrowed, engine, &mut streamed).unwrap();
+        prop_assert_eq!(streamed, expected);
     }
 
     // Archives written as the reference writes them decode to their entries through both decoders.
@@ -92,9 +85,7 @@ proptest! {
         let data = reference_encode(&entries, id);
 
         prop_assert_eq!(reference(&data), Some(entries.clone()));
-        prop_assert_eq!(decode_in_memory(&data), Some(entries.clone()));
-        #[cfg(feature = "std")]
-        prop_assert_eq!(decode_streamed(&data), Some(entries));
+        check_decoders(&data)?;
     }
 
     // Archives with flipped bytes and cut tails get the reference's answer, whether that is entries or a rejection.

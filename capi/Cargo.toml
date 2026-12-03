@@ -14,6 +14,8 @@ subdirectory = "rpgmard"
 [package.metadata.capi.pkg_config]
 name = "rpgmard"
 filename = "rpgmard"
+# `Cflags` points above the `rpgmard/` header directory, so `#include <rpgmard/rpgmard.h>` works with any prefix.
+strip_include_path_components = 1
 
 [package.metadata.capi.library]
 name = "rpgmard"
@@ -26,6 +28,8 @@ doctest = false
 [features]
 default = ["std"]
 std = ["rpgmad-lib/std"]
+# `cargo-c` enables this feature, and refuses a package without it.
+capi = []
 
 [dependencies]
 rpgmad-lib = { path = "..", default-features = false }

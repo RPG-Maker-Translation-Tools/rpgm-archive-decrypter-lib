@@ -2,7 +2,7 @@
 //! Drives the C ABI the way a C caller does: starts an archive, pulls its entries, and encrypts entries that point into
 //! the input. Every result must match the Rust API.
 use libfuzzer_sys::fuzz_target;
-use rpgmad_lib::{ArchiveEntry, Engine, decrypt, encrypt_to_vec};
+use rpgmad_lib::{ArchiveEntry, Engine, decrypt_in_place, encrypt_to_vec};
 use rpgmard::{
     RpgmardArchiveEntry, RpgmardDecrypter, RpgmardStatus, rpgmard_decrypter_entries_left, rpgmard_decrypter_init,
     rpgmard_decrypter_next_entry, rpgmard_decrypter_start, rpgmard_encrypt, rpgmard_encrypted_buffer_size,
@@ -74,36 +74,35 @@ fn check_encrypt(data: &[u8]) {
     let borrowed: Vec<ArchiveEntry> = chunks.iter().map(|&(path, data)| ArchiveEntry { path, data }).collect();
 
     for (engine, c_engine) in [(Engine::Older, 1), (Engine::Vxace, 3)] {
-        let expected = encrypt_to_vec(&borrowed, engine);
+        // The writer only refuses over 1048576 entries or 4 GiB, which the capped input can't reach.
+        let expected = encrypt_to_vec(&borrowed, engine).expect("the Rust API refused a small archive");
 
         // SAFETY: `raw` and the input its pointers come from stay alive for every call below.
         let size = unsafe { rpgmard_encrypted_buffer_size(raw.as_ptr(), raw.len(), c_engine) };
         let mut buffer = vec![0xAA; size];
         let status = unsafe { rpgmard_encrypt(raw.as_ptr(), raw.len(), c_engine, buffer.as_mut_ptr(), buffer.len()) };
 
-        match expected {
-            Ok(expected) => {
-                assert!(
-                    status == RpgmardStatus::Ok,
-                    "{engine}: C encrypt refused an archive the Rust API wrote"
-                );
-                assert_eq!(buffer, expected, "{engine}: C archive differs from the Rust one");
-            }
-            Err(_) => assert!(
-                status != RpgmardStatus::Ok,
-                "{engine}: C encrypt wrote an archive Rust refused"
-            ),
-        }
+        assert!(
+            status == RpgmardStatus::Ok,
+            "{engine}: C encrypt refused an archive the Rust API wrote"
+        );
+        assert_eq!(buffer, expected, "{engine}: C archive differs from the Rust one");
     }
 }
 
 fuzz_target!(|data: &[u8]| {
-    let expected = decrypt(&mut data.to_vec()).ok().map(|entries| {
-        entries
-            .map(|entry| (entry.path.to_vec(), entry.data.to_vec()))
-            .collect::<Vec<_>>()
-    });
-    assert_eq!(c_decrypt(&mut data.to_vec()).ok(), expected, "input: {data:?}");
+    // Statuses are compared as numbers, which can be printed.
+    let expected = decrypt_in_place(&mut data.to_vec())
+        .map(|entries| {
+            entries
+                .map(|entry| (entry.path.to_vec(), entry.data.to_vec()))
+                .collect::<Vec<_>>()
+        })
+        .map_err(|error| RpgmardStatus::from(error) as u32);
+    let found = c_decrypt(&mut data.to_vec()).map_err(|status| status as u32);
+    assert_eq!(found, expected, "input: {data:?}");
 
-    check_encrypt(data);
+    // Capped, since the real-archive seeds raise the input limit to hundreds of KiB, and encrypting that many entries
+    // leaves few runs. It also keeps the archive far below what the writer refuses.
+    check_encrypt(&data[..data.len().min(4096)]);
 });

@@ -1,3 +1,29 @@
+## 8.0.0
+
+### Breaking
+
+- `decrypt` and `encrypt` now read and write forward-only streams via `io::Read` and `io::Write`, including on `core`-only (`no_std`) targets. Rename existing buffer calls to `decrypt_in_place` and `encrypt_to_slice` (`encrypt_to_slice` also returns the written `&mut [u8]` prefix).
+- Removed `decrypt_from_reader`, `encrypt_to_writer`, `StreamArchive`, `EntryReader`, `StreamExtractError`, and `StreamEncryptError`. Use `decrypt` / `decrypt_alloc` and `encrypt` with `Payload`, `Record`, `DecodeError`, `EncodeError`, and `io` instead.
+- `EntrySource` now uses `io::Read` and `io::Result` instead of `std::io` so it works without `std`, and `encrypt_to_vec` now requires `I::IntoIter: Clone` on the entry iterator.
+
+### Added
+
+- Added the `io` module (`Read`, `Write`, `Error`, `ErrorKind`, `Result`, `read_exact`, `write_all`) for blocking byte streams on both `std` and `no_std` targets.
+- Added `decrypt_alloc` (behind `alloc`), which manages path and VX Ace `Record` workspace storage for the caller.
+- Added `encrypt_uninit` and `encrypt_with_key` for encrypting into `MaybeUninit<u8>` buffers (and with an explicit VX Ace table seed), plus `archive_size` to compute an archive's byte size from `(path_len, data_len)` pairs.
+- Added `EncryptError::ChangedEntries` for when entry metadata or payload lengths change between passes.
+- Releases attach prebuilt C libraries (shared and static, `-O2 -g`) for Linux x86_64 and Windows x86_64 MSVC, with the header, and the WASM package.
+
+### C
+
+- Added C streaming support via synchronous callbacks: `rpgmard_encrypt_stream`, `rpgmard_decrypt_stream`, `RpgmardReader`, `RpgmardWriter`, `RpgmardStreamEntry`, `RpgmardRecord`, and `RpgmardStatus` variants `IoError`, `WorkspaceTooSmall`, and `ChangedEntries` (with messages in `rpgmard_status_message`).
+- `rpgmard_entry_path_is_safe` in C now returns `false` when `path` is null, and `rpgmard_engine_from_extension` returns `0` when `extension` is null.
+
+### WASM
+
+- Added WebAssembly streaming support via synchronous callbacks: `encryptArchiveStream`, `decryptArchiveStream`, `StreamEntry`, and the TypeScript callback types `ArchiveRead`, `ArchiveWrite`, and `ArchiveVisit`.
+- `decryptArchive` and `encryptArchive` in JavaScript now stream directly to and from `Uint8Array`s without copying the whole archive through WebAssembly linear memory.
+
 ## 7.0.0
 
 - **Breaking:** `Decrypter` is removed. Use `decrypt` to read an archive and `encrypt` or `encrypt_to_vec` to write one.

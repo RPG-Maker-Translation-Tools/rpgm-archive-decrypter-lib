@@ -13,18 +13,21 @@ license.workspace = true
 keywords = ["rpgmaker", "rgss", "archive", "decrypt", "encrypt"]
 categories = ["encoding", "game-development"]
 exclude = [
+    "/.cargo",
     "/.gitignore",
     "/.gitattributes",
     "/.github",
     "/rustfmt.toml",
     "/tests",
+    "/CHANGELOG.md",
+    "/docs",
 ]
 
 [workspace]
 members = ["capi", "wasm"]
 
 [workspace.package]
-version = "7.0.0"
+version = "8.0.0"
 edition = "2021"
 rust-version = "1.81.0"
 authors = ["savannstm <savannstm@gmail.com>"]
@@ -36,23 +39,43 @@ homepage = "https://crates.io/crates/rpgmad-lib"
 [features]
 default = ["std"]
 alloc = []
-std = ["alloc", "thiserror/std", "serde?/std"]
+std = ["alloc", "serde?/std"]
 serde = ["dep:serde"]
 
 [dependencies]
 serde = { version = "1.0.229", default-features = false, features = [
     "derive",
 ], optional = true }
-thiserror = { version = "2.0.21", default-features = false, features = [] }
 
 [dev-dependencies]
-encoding_rs = "0.8.42"
-marshal-rs = "4.0.0"
+encoding_rs = "0.8.44"
+marshal-rs = "5.0.0"
 proptest = "1.12.0"
+serde_json = "1.0.154"
 
-# The `no_std` C build needs abort-on-panic, and the panic handler in capi/src/lib.rs aborts anyway.
 [profile.dev]
 panic = "abort"
 
 [profile.release]
 panic = "abort"
+
+# Distributed C libraries: release with `-O2 -g` equivalents (`opt-level = 2`, full debug info).
+[profile.dist]
+inherits = "release"
+opt-level = 2
+debug = 2
+
+[profile.opt]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[profile.size]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

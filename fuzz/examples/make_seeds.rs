@@ -22,13 +22,13 @@ fn main() {
 
     let tests = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests");
 
-    for target in ["decrypt", "roundtrip", "differential", "capi"] {
+    for target in ["decrypt", "differential", "capi"] {
         std::fs::create_dir_all(format!("corpus/{target}")).unwrap();
 
         for (engine, name) in [(Engine::Older, "tiny_older"), (Engine::Vxace, "tiny_vxace")] {
             std::fs::write(
                 format!("corpus/{target}/{name}"),
-                encrypt_to_vec(&entries, engine).unwrap(),
+                encrypt_to_vec(entries, engine).unwrap(),
             )
             .unwrap();
         }

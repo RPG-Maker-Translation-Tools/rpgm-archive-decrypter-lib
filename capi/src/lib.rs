@@ -7,6 +7,9 @@ use core::{
 };
 use rpgmad_lib::{ArchiveEntry as InnerArchiveEntry, EncryptError, Engine as InnerEngine, Entries, ExtractError};
 
+mod stream;
+pub use stream::*;
+
 // No heap types, so no_std needs only a panic handler. Doesn't link `std`, to avoid a duplicate lang item.
 #[cfg(not(feature = "std"))]
 #[panic_handler]
@@ -16,6 +19,12 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
     }
     unsafe { abort() }
 }
+
+// The prebuilt `core` refers to the unwinding personality, even though this build aborts on panic. Without it,
+// neither the static nor the shared library links.
+#[cfg(not(feature = "std"))]
+#[no_mangle]
+const extern "C" fn rust_eh_personality() {}
 
 /// Target/source RPG Maker engine of an archive. Passed as a plain `uint32_t`, so out-of-range values are rejected.
 #[repr(C)]
@@ -42,9 +51,13 @@ const fn parse_engine(raw: u32) -> Option<InnerEngine> {
 ///
 /// # Safety
 ///
-/// `extension` must be null or valid for reading `extension_len` bytes (null is fine for a length of 0).
+/// A null `extension` returns 0. Otherwise it must be valid for reading `extension_len` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn rpgmard_engine_from_extension(extension: *const u8, extension_len: usize) -> u32 {
+    if extension.is_null() {
+        return 0;
+    }
+
     // SAFETY: caller guarantees `extension` is valid for `extension_len` reads, see `bytes`.
     let Ok(extension) = core::str::from_utf8(unsafe { bytes(extension, extension_len) }) else {
         return 0;
@@ -79,6 +92,12 @@ pub enum RpgmardStatus {
     Unknown = 9,
     /// The archive has more entries than the library accepts.
     TooManyEntries = 10,
+    /// A stream callback failed or returned an invalid transfer count.
+    IoError = 11,
+    /// Decryption requires more path bytes or VX Ace record slots.
+    WorkspaceTooSmall = 12,
+    /// Input metadata or a payload length changed during encryption.
+    ChangedEntries = 13,
 }
 
 impl From<ExtractError> for RpgmardStatus {
@@ -99,6 +118,7 @@ impl From<EncryptError> for RpgmardStatus {
         match error {
             EncryptError::TooLarge => Self::TooLarge,
             EncryptError::BufferTooSmall => Self::BufferTooSmall,
+            EncryptError::ChangedEntries => Self::ChangedEntries,
             EncryptError::TooManyEntries => Self::TooManyEntries,
             _ => Self::Unknown,
         }
@@ -108,7 +128,7 @@ impl From<EncryptError> for RpgmardStatus {
 /// Returns a static, NUL-terminated, human-readable description of a `RpgmardStatus` value, or of an unknown value.
 #[no_mangle]
 pub extern "C" fn rpgmard_status_message(status: u32) -> *const c_char {
-    const MESSAGES: [&CStr; 11] = [
+    const MESSAGES: [&CStr; 14] = [
         c"Ok.",
         c"Invalid archive file header.",
         c"Invalid game engine, expected 1 for XP/VX or 3 for VX Ace.",
@@ -120,6 +140,9 @@ pub extern "C" fn rpgmard_status_message(status: u32) -> *const c_char {
         c"The archive is too large for the format, or there was not enough memory to build it.",
         c"Unknown error.",
         c"The archive has more entries than the library accepts.",
+        c"Stream callback failed.",
+        c"Insufficient streaming decryption workspace.",
+        c"Archive entry metadata or payload length changed.",
     ];
 
     MESSAGES
@@ -138,8 +161,8 @@ pub struct RpgmardArchiveEntry {
     pub data_len: usize,
 }
 
-/// Returns whether `path` (`path_len` bytes) is safe to join onto an output directory, see
-/// `ArchiveEntry::path_components`. Null is fine for a length of 0.
+/// Checks the path syntax of `path` (`path_len` bytes), see `ArchiveEntry::path_components`.
+/// The caller must handle filesystem links, path length limits and collisions. A null path returns false.
 ///
 /// `path` must be UTF-8: decode Shift JIS names first, since the byte `\` (0x5C) can end a Shift JIS character.
 ///
@@ -148,6 +171,10 @@ pub struct RpgmardArchiveEntry {
 /// `path` must be null or valid for reading `path_len` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn rpgmard_entry_path_is_safe(path: *const u8, path_len: usize) -> bool {
+    if path.is_null() {
+        return false;
+    }
+
     // SAFETY: caller guarantees `path` is valid for `path_len` reads, see `bytes`.
     let path = unsafe { bytes(path, path_len) };
 
@@ -158,6 +185,9 @@ type DecrypterState = Option<Entries<'static>>;
 
 /// Decrypter state. Caller-owned storage, no heap. Init with `rpgmard_decrypter_init`. No free function: the storage
 /// just goes out of scope. Contents are private.
+///
+/// Keep an active decrypter in one place and access it from only one thread at a time. Do not copy or move it after
+/// starting an archive.
 #[repr(C)]
 pub struct RpgmardDecrypter {
     storage: [u64; 8],
@@ -206,8 +236,8 @@ pub unsafe extern "C" fn rpgmard_decrypter_init(out: *mut RpgmardDecrypter) -> R
 /// # Safety
 ///
 /// `decrypter` must be null or point to a `RpgmardDecrypter` that `rpgmard_decrypter_init` initialised. `data` must point
-/// to `data_len` initialized bytes that stay valid and unaliased until `decrypter` is started again or dropped, and
-/// `data_len` must be at most `isize::MAX`.
+/// to `data_len` initialized bytes in storage disjoint from `decrypter`. They must stay valid and unaliased until
+/// `decrypter` is started again or dropped. `data_len` must be at most `isize::MAX`.
 #[no_mangle]
 pub unsafe extern "C" fn rpgmard_decrypter_start(
     decrypter: *mut RpgmardDecrypter,
@@ -233,15 +263,12 @@ pub unsafe extern "C" fn rpgmard_decrypter_start(
     // SAFETY: `Entries`' lifetime stands in for `data`'s, which the caller guarantees per this function's contract.
     let data: &'static mut [u8] = unsafe { mem::transmute(data) };
 
-    match rpgmad_lib::decrypt(data) {
+    match rpgmad_lib::decrypt_in_place(data) {
         Ok(entries) => {
             *state = Some(entries);
             RpgmardStatus::Ok
         }
-        Err(error) => {
-            *state = None;
-            error.into()
-        }
+        Err(error) => error.into(),
     }
 }
 
@@ -271,7 +298,8 @@ pub unsafe extern "C" fn rpgmard_decrypter_entries_left(decrypter: *mut RpgmardD
 /// # Safety
 ///
 /// `decrypter` must be null or point to a `RpgmardDecrypter` that `rpgmard_decrypter_init` initialised. `out_entry` must be null
-/// or valid for writing a `RpgmardArchiveEntry`. The buffer given to `rpgmard_decrypter_start` must still be alive.
+/// or valid for writing a `RpgmardArchiveEntry` in storage disjoint from both `decrypter` and its archive buffer.
+/// The buffer given to `rpgmard_decrypter_start` must still be alive.
 #[no_mangle]
 pub unsafe extern "C" fn rpgmard_decrypter_next_entry(
     decrypter: *mut RpgmardDecrypter,
@@ -346,7 +374,8 @@ unsafe fn entry_iter<'a>(
 /// `engine` is an `RpgmardEngine` value.
 ///
 /// Returns 0 if `engine` is invalid, or if `entries` is null and `entries_len` isn't 0. Returns `SIZE_MAX` if the archive
-/// can't be written at all (more than 1048576 entries, or 4 GiB or more). Never allocates.
+/// can't be written (more than 1048576 entries, 4 GiB or more, or beyond the target's maximum slice size).
+/// Never allocates.
 ///
 /// # Safety
 ///
@@ -374,13 +403,15 @@ pub unsafe extern "C" fn rpgmard_encrypted_buffer_size(
 ///
 /// `out_buffer_len` must be at least the size returned by `rpgmard_encrypted_buffer_size` for the same
 /// `entries`/`engine`, or the call fails with `RPGMARD_STATUS_BUFFER_TOO_SMALL`. If the archive is 4 GiB or more
-/// it fails with `RPGMARD_STATUS_TOO_LARGE`, and if it has more than 1048576 entries it fails with
+/// or exceeds the target's maximum slice size, it fails with `RPGMARD_STATUS_TOO_LARGE`. More than 1048576 entries returns
 /// `RPGMARD_STATUS_TOO_MANY_ENTRIES`. In both cases `out_buffer` is left untouched. A null `out_buffer` returns
-/// `RPGMARD_STATUS_NULL_ARGUMENT`.
+/// `RPGMARD_STATUS_NULL_ARGUMENT`. The output storage may be uninitialized.
 ///
 /// # Safety
 ///
-/// Same as `rpgmard_encrypted_buffer_size`, plus `out_buffer` must be valid for writing `out_buffer_len` bytes.
+/// Same as `rpgmard_encrypted_buffer_size`, plus `out_buffer` must be null or valid for writing `out_buffer_len`
+/// bytes, with `out_buffer_len` at most `isize::MAX`. The output buffer must be disjoint from the entries array and
+/// all of its path and data buffers.
 #[no_mangle]
 pub unsafe extern "C" fn rpgmard_encrypt(
     entries: *const RpgmardArchiveEntry,
@@ -397,301 +428,16 @@ pub unsafe extern "C" fn rpgmard_encrypt(
         return RpgmardStatus::InvalidEngine;
     };
 
-    // SAFETY: caller guarantees `out_buffer` points to `out_buffer_len` writable bytes.
-    let out_buffer = unsafe { slice::from_raw_parts_mut(out_buffer, out_buffer_len) };
-
     // SAFETY: caller guarantees `entries` upholds `entry_iter`'s safety contract for the duration of this call.
-    match rpgmad_lib::encrypt(unsafe { entry_iter(entries, entries_len) }, engine, out_buffer) {
-        Ok(()) => RpgmardStatus::Ok,
+    let entries = unsafe { entry_iter(entries, entries_len) };
+    // SAFETY: the buffer is writable and disjoint from the inputs, and MaybeUninit permits uninitialized bytes.
+    let output = unsafe { slice::from_raw_parts_mut(out_buffer.cast(), out_buffer_len) };
+    match rpgmad_lib::encrypt_uninit(entries, engine, output) {
+        Ok(_) => RpgmardStatus::Ok,
         Err(error) => error.into(),
     }
 }
 
 #[cfg(all(test, feature = "std"))]
 #[allow(clippy::pedantic, clippy::nursery, clippy::type_complexity)]
-mod tests {
-    use super::*;
-    use core::ptr;
-
-    const OLDER: u32 = RpgmardEngine::Older as u32;
-    const VXACE: u32 = RpgmardEngine::Vxace as u32;
-
-    fn entry(path: &'static [u8], data: &'static [u8]) -> RpgmardArchiveEntry {
-        RpgmardArchiveEntry {
-            path: path.as_ptr(),
-            path_len: path.len(),
-            data: data.as_ptr(),
-            data_len: data.len(),
-        }
-    }
-
-    fn encrypt(entries: &[RpgmardArchiveEntry], engine: u32) -> Result<Vec<u8>, RpgmardStatus> {
-        let size = unsafe { rpgmard_encrypted_buffer_size(entries.as_ptr(), entries.len(), engine) };
-        let mut buffer = vec![0xAA; size];
-        let status = unsafe {
-            rpgmard_encrypt(
-                entries.as_ptr(),
-                entries.len(),
-                engine,
-                buffer.as_mut_ptr(),
-                buffer.len(),
-            )
-        };
-
-        if status == RpgmardStatus::Ok {
-            Ok(buffer)
-        } else {
-            Err(status)
-        }
-    }
-
-    /// Returns every `(path, data)` of `archive`, or the status `rpgmard_decrypter_start` failed with.
-    fn decrypt(archive: &mut [u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, RpgmardStatus> {
-        let mut decrypter = mem::MaybeUninit::<RpgmardDecrypter>::uninit();
-        let decrypter = decrypter.as_mut_ptr();
-
-        unsafe {
-            assert!(rpgmard_decrypter_init(decrypter) == RpgmardStatus::Ok);
-
-            let status = rpgmard_decrypter_start(decrypter, archive.as_mut_ptr(), archive.len());
-            if status != RpgmardStatus::Ok {
-                assert!(!rpgmard_decrypter_next_entry(decrypter, &mut entry(b"", b"")));
-                assert_eq!(rpgmard_decrypter_entries_left(decrypter), 0);
-                return Err(status);
-            }
-
-            let mut found = Vec::new();
-            let mut out = entry(b"", b"");
-            while rpgmard_decrypter_next_entry(decrypter, &mut out) {
-                found.push((
-                    bytes(out.path, out.path_len).to_vec(),
-                    bytes(out.data, out.data_len).to_vec(),
-                ));
-            }
-            Ok(found)
-        }
-    }
-
-    #[test]
-    fn round_trip_with_null_empty_data() {
-        for engine in [OLDER, VXACE] {
-            let mut entries = [entry(b"Graphics\\a.png", b"0123456789"), entry(b"empty", b"")];
-            entries[1].data = ptr::null();
-
-            let mut archive = encrypt(&entries, engine).unwrap();
-
-            assert_eq!(
-                decrypt(&mut archive).unwrap(),
-                [
-                    (b"Graphics\\a.png".to_vec(), b"0123456789".to_vec()),
-                    (b"empty".to_vec(), vec![])
-                ]
-            );
-        }
-    }
-
-    #[test]
-    fn decrypts_real_archives() {
-        for archive in [
-            &include_bytes!("../../tests/Game.rgss3a")[..],
-            &include_bytes!("../../tests/Game.rgss2a")[..],
-        ] {
-            let mut archive = archive.to_vec();
-            let found = decrypt(&mut archive).unwrap();
-            assert!(!found.is_empty());
-            assert!(found.iter().all(|(path, _)| path.contains(&b'\\')));
-        }
-    }
-
-    #[test]
-    fn entries_left_counts_down() {
-        let entries = [entry(b"a", b"1"), entry(b"b", b"2"), entry(b"c", b"3")];
-        let mut archive = encrypt(&entries, VXACE).unwrap();
-
-        let mut decrypter = mem::MaybeUninit::<RpgmardDecrypter>::uninit();
-        let decrypter = decrypter.as_mut_ptr();
-        unsafe {
-            rpgmard_decrypter_init(decrypter);
-            assert_eq!(rpgmard_decrypter_entries_left(decrypter), 0);
-            rpgmard_decrypter_start(decrypter, archive.as_mut_ptr(), archive.len());
-
-            let mut out = entry(b"", b"");
-            for left in [3, 2, 1, 0] {
-                assert_eq!(rpgmard_decrypter_entries_left(decrypter), left);
-                assert_eq!(rpgmard_decrypter_next_entry(decrypter, &mut out), left != 0);
-            }
-        }
-    }
-
-    #[test]
-    fn invalid_archives_report_statuses() {
-        assert_eq!(decrypt(&mut []).err(), Some(RpgmardStatus::Truncated));
-        assert_eq!(decrypt(&mut [0; 8]).err(), Some(RpgmardStatus::InvalidHeader));
-        assert_eq!(
-            decrypt(&mut b"RGSSAD\0\x02".to_vec()).err(),
-            Some(RpgmardStatus::InvalidEngine)
-        );
-        assert_eq!(
-            decrypt(&mut b"RGSSAD\0\x01\x01".to_vec()).err(),
-            Some(RpgmardStatus::Truncated)
-        );
-
-        let mut archive = encrypt(&[entry(b"a", b"hello")], VXACE).unwrap();
-        archive.truncate(archive.len() - 1);
-        assert_eq!(decrypt(&mut archive).err(), Some(RpgmardStatus::Truncated));
-    }
-
-    #[test]
-    fn null_arguments() {
-        let mut byte = 0u8;
-        let mut out = entry(b"", b"");
-        let entries = [entry(b"a", b"b")];
-
-        unsafe {
-            assert!(rpgmard_decrypter_init(ptr::null_mut()) == RpgmardStatus::NullArgument);
-            assert!(rpgmard_decrypter_start(ptr::null_mut(), &mut byte, 1) == RpgmardStatus::NullArgument);
-            assert!(!rpgmard_decrypter_next_entry(ptr::null_mut(), &mut out));
-            assert_eq!(rpgmard_decrypter_entries_left(ptr::null_mut()), 0);
-            assert_eq!(rpgmard_encrypted_buffer_size(ptr::null(), 1, VXACE), 0);
-            assert!(rpgmard_encrypt(ptr::null(), 1, VXACE, &mut byte, 1) == RpgmardStatus::NullArgument);
-            assert!(rpgmard_encrypt(entries.as_ptr(), 1, VXACE, ptr::null_mut(), 0) == RpgmardStatus::NullArgument);
-        }
-    }
-
-    #[test]
-    fn restart_replaces_the_archive() {
-        let mut first = encrypt(&[entry(b"a", b"1"), entry(b"b", b"2")], VXACE).unwrap();
-        let mut second = encrypt(&[entry(b"c", b"3")], OLDER).unwrap();
-
-        let mut decrypter = mem::MaybeUninit::<RpgmardDecrypter>::uninit();
-        let decrypter = decrypter.as_mut_ptr();
-        unsafe {
-            assert!(rpgmard_decrypter_init(decrypter) == RpgmardStatus::Ok);
-            assert!(rpgmard_decrypter_start(decrypter, first.as_mut_ptr(), first.len()) == RpgmardStatus::Ok);
-            assert_eq!(rpgmard_decrypter_entries_left(decrypter), 2);
-
-            assert!(rpgmard_decrypter_start(decrypter, second.as_mut_ptr(), second.len()) == RpgmardStatus::Ok);
-            assert_eq!(rpgmard_decrypter_entries_left(decrypter), 1);
-
-            // A null `out_entry` is refused without taking an entry.
-            assert!(!rpgmard_decrypter_next_entry(decrypter, ptr::null_mut()));
-            assert_eq!(rpgmard_decrypter_entries_left(decrypter), 1);
-
-            let mut out = entry(b"", b"");
-            assert!(rpgmard_decrypter_next_entry(decrypter, &mut out));
-            assert_eq!(bytes(out.path, out.path_len), b"c");
-            assert_eq!(bytes(out.data, out.data_len), b"3");
-            assert!(!rpgmard_decrypter_next_entry(decrypter, &mut out));
-        }
-    }
-
-    #[test]
-    fn vxace_output_has_no_unwritten_bytes() {
-        // The buffer is pre-filled with 0xAA, so a byte `encrypt` skipped would stay 0xAA.
-        let archive = encrypt(&[entry(b"a", b"hello")], VXACE).unwrap();
-        assert_eq!(archive.len(), 12 + 16 + 1 + 16 + 5);
-        assert!(!archive[12..].windows(12).any(|window| window == [0xAA; 12]));
-    }
-
-    #[test]
-    fn rejects_invalid_arguments() {
-        let entries = [entry(b"a", b"b")];
-        assert!(encrypt(&entries, 2).err() == Some(RpgmardStatus::InvalidEngine));
-        assert_eq!(unsafe { rpgmard_encrypted_buffer_size(entries.as_ptr(), 1, 2) }, 0);
-
-        let mut buffer = [0u8; 1];
-        let status = unsafe { rpgmard_encrypt(entries.as_ptr(), 1, VXACE, buffer.as_mut_ptr(), 1) };
-        assert!(status == RpgmardStatus::BufferTooSmall);
-    }
-
-    #[cfg(target_pointer_width = "64")]
-    #[test]
-    fn too_large_archives_are_reported_not_written() {
-        // Zeroed memory is only committed when touched, so five of these cost nothing.
-        let big = vec![0u8; 1 << 30];
-        let big_entry = RpgmardArchiveEntry {
-            path: b"a".as_ptr(),
-            path_len: 1,
-            data: big.as_ptr(),
-            data_len: big.len(),
-        };
-        let entries = [(); 5].map(|()| RpgmardArchiveEntry { ..big_entry });
-
-        let mut buffer = [0xAAu8; 16];
-        let status = unsafe { rpgmard_encrypt(entries.as_ptr(), 5, VXACE, buffer.as_mut_ptr(), buffer.len()) };
-
-        assert!(status == RpgmardStatus::TooLarge);
-        assert_eq!(buffer, [0xAA; 16]);
-    }
-
-    #[test]
-    fn failed_start_with_null_data_drops_the_previous_archive() {
-        let mut archive = encrypt(&[entry(b"a", b"b")], VXACE).unwrap();
-
-        let mut decrypter = mem::MaybeUninit::<RpgmardDecrypter>::uninit();
-        let decrypter = decrypter.as_mut_ptr();
-        unsafe {
-            assert!(rpgmard_decrypter_init(decrypter) == RpgmardStatus::Ok);
-            assert!(rpgmard_decrypter_start(decrypter, archive.as_mut_ptr(), archive.len()) == RpgmardStatus::Ok);
-            assert!(rpgmard_decrypter_start(decrypter, ptr::null_mut(), 0) == RpgmardStatus::NullArgument);
-            assert_eq!(rpgmard_decrypter_entries_left(decrypter), 0);
-            assert!(!rpgmard_decrypter_next_entry(decrypter, &mut entry(b"", b"")));
-        }
-    }
-
-    #[test]
-    fn empty_archive_with_null_entry_list() {
-        for engine in [OLDER, VXACE] {
-            let size = unsafe { rpgmard_encrypted_buffer_size(ptr::null(), 0, engine) };
-            let mut archive = vec![0xAA; size];
-
-            let status = unsafe { rpgmard_encrypt(ptr::null(), 0, engine, archive.as_mut_ptr(), archive.len()) };
-            assert!(status == RpgmardStatus::Ok);
-            assert!(decrypt(&mut archive).unwrap().is_empty());
-        }
-    }
-
-    #[test]
-    fn engine_extensions_and_path_safety() {
-        let engine = |ext: &str| unsafe { rpgmard_engine_from_extension(ext.as_ptr(), ext.len()) };
-        assert_eq!(engine("RGSSAD"), OLDER);
-        assert_eq!(engine("rgss2a"), OLDER);
-        assert_eq!(engine("rgss3a"), VXACE);
-        assert_eq!(engine("zip"), 0);
-        assert_eq!(unsafe { rpgmard_engine_from_extension([0xFF].as_ptr(), 1) }, 0);
-
-        let safe = |path: &[u8]| unsafe { rpgmard_entry_path_is_safe(path.as_ptr(), path.len()) };
-        assert!(safe(b"Graphics\\a.png"));
-        assert!(!safe(b"../escape.png"));
-    }
-
-    #[test]
-    fn status_messages() {
-        for status in 0..=10 {
-            let message = unsafe { CStr::from_ptr(rpgmard_status_message(status)) };
-            assert!(!message.to_bytes().is_empty());
-        }
-    }
-}
-
-#[cfg(test)]
-mod error_mapping_tests {
-    use super::*;
-
-    #[test]
-    fn archive_errors_map_to_their_statuses() {
-        assert_eq!(
-            RpgmardStatus::from(ExtractError::Corrupt { offset: 0 }),
-            RpgmardStatus::Corrupt
-        );
-        assert_eq!(
-            RpgmardStatus::from(ExtractError::TooManyEntries),
-            RpgmardStatus::TooManyEntries
-        );
-        assert_eq!(
-            RpgmardStatus::from(EncryptError::TooManyEntries),
-            RpgmardStatus::TooManyEntries
-        );
-        assert_eq!(RpgmardStatus::from(EncryptError::TooLarge), RpgmardStatus::TooLarge);
-    }
-}
+mod tests;

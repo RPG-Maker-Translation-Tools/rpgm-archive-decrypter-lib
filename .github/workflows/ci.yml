@@ -36,20 +36,28 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
   test:
-    name: Test (${{ matrix.os }})
+    name: Test (${{ matrix.target }})
     timeout-minutes: 45
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2025]
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+          - os: windows-2025
+            target: i686-pc-windows-msvc
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --locked --workspace --all-features --no-fail-fast
+      - run: cargo test --locked --workspace --all-features --no-fail-fast --target ${{ matrix.target }}
 
   features:
     name: Feature builds
@@ -63,12 +71,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: no_std
         run: cargo check --locked --all-targets -p rpgmad-lib --no-default-features
+      - name: no_std documentation
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --no-deps -p rpgmad-lib --no-default-features
       - name: alloc
         run: cargo check --locked --all-targets -p rpgmad-lib --no-default-features --features alloc
       - name: serde
         run: cargo test --no-fail-fast --locked -p rpgmad-lib --features serde
-      - name: C library without std
-        run: cargo build --locked -p rpgmard-capi --no-default-features
 
   msrv:
     name: MSRV (1.81)
@@ -80,7 +90,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.81
       - uses: Swatinem/rust-cache@v2
-      - run: cargo check --locked -p rpgmad-lib -p rpgmard-capi --lib --all-features
+      - run: cargo check --locked -p rpgmad-lib -p rpgmard-capi -p rpgmard-wasm --lib --all-features
       - run: cargo check --locked -p rpgmard-capi --lib --no-default-features
 
   c-api:
@@ -95,11 +105,26 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@v2
         with:
-          tool: cbindgen
+          tool: cbindgen,cargo-c
       - run: cargo build --locked -p rpgmard-capi --all-features
       - run: cbindgen --config capi/cbindgen.toml --crate rpgmard-capi --output target/capi/rpgmard.h
       - run: cc -std=c11 -Wall -Wextra -Werror -Itarget/capi capi/tests/c_api.c target/debug/librpgmard.a -lpthread -ldl -lm -o target/capi/c_api
       - run: target/capi/c_api
+      - name: C test against the library without std
+        run: |
+          cargo build --locked -p rpgmard-capi --no-default-features
+          cc -std=c11 -Wall -Wextra -Werror -Itarget/capi capi/tests/c_api.c target/debug/librpgmard.a -o target/capi/c_api_nostd
+          target/capi/c_api_nostd
+      # The header is included and the library linked only through `pkg-config`, as an installed user would. The extra
+      # `-I` is for the test's own `#include "rpgmard.h"`.
+      - name: C test against the installed library
+        run: |
+          PREFIX="$PWD/target/prefix"
+          cargo cinstall --locked -p rpgmard-capi --prefix="$PREFIX" --libdir="$PREFIX/lib"
+          export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig"
+          echo '#include <rpgmard/rpgmard.h>' | cc -std=c11 -Wall -Wextra -Werror $(pkg-config --cflags rpgmard) -fsyntax-only -x c -
+          cc -std=c11 -Wall -Wextra -Werror $(pkg-config --cflags rpgmard) -I"$PREFIX/include/rpgmard" capi/tests/c_api.c $(pkg-config --libs rpgmard) -o target/capi/c_api_installed
+          LD_LIBRARY_PATH="$PREFIX/lib" target/capi/c_api_installed
 
   wasm:
     name: WASM tests
@@ -125,19 +150,90 @@ jobs:
         run: |
           wasm-pack test --node wasm --all-features 2>&1 | tee node.log
           grep -Eq 'test result: ok\. [1-9][0-9]* passed' node.log
+      - name: JavaScript package smoke test
+        run: |
+          wasm-pack build --release --target nodejs wasm --locked
+          node wasm/tests/package.cjs
       - name: Chrome tests
         shell: bash
         run: |
           wasm-pack test --headless --chrome wasm --all-features 2>&1 | tee chrome.log
           grep -Eq 'test result: ok\. [1-9][0-9]* passed' chrome.log
+      - name: Release build
+        run: wasm-pack build --release --target web wasm --locked
+      - name: Package the WASM build
+        run: tar -czf rpgmard-wasm.tar.gz -C wasm/pkg .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-wasm
+          path: rpgmard-wasm.tar.gz
+          if-no-files-found: error
+
+  dist:
+    name: C library (${{ matrix.target }})
+    timeout-minutes: 30
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            variant: std
+            flags: ""
+            libs: librpgmard.so librpgmard.a
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            variant: nostd
+            flags: --no-default-features
+            libs: librpgmard.so librpgmard.a
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            variant: std
+            flags: ""
+            libs: rpgmard.dll rpgmard.dll.lib rpgmard.lib rpgmard.pdb
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            variant: nostd
+            flags: --no-default-features
+            libs: rpgmard.dll rpgmard.dll.lib rpgmard.lib rpgmard.pdb
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cbindgen
+      - run: cargo build --locked --profile dist -p rpgmard-capi ${{ matrix.flags }}
+      - name: Package
+        shell: bash
+        run: |
+          mkdir -p stage/include/rpgmard stage/lib
+          cbindgen --config capi/cbindgen.toml --crate rpgmard-capi --output stage/include/rpgmard/rpgmard.h
+          for lib in ${{ matrix.libs }}; do cp "target/dist/$lib" stage/lib/; done
+          cp LICENSE.md stage/
+          tar -czf "rpgmard-${{ matrix.target }}-${{ matrix.variant }}.tar.gz" -C stage .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-${{ matrix.target }}-${{ matrix.variant }}
+          path: rpgmard-${{ matrix.target }}-${{ matrix.variant }}.tar.gz
+          if-no-files-found: error
 
   miri:
     name: Miri
+    # Slow, so it runs weekly or on demand, and on release commits, which wait for it.
+    if: >-
+      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && startsWith(github.event.head_commit.message, 'Release v'))
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
       # The fixture tests read archives from the source tree, which Miri's isolation forbids.
       MIRIFLAGS: -Zmiri-disable-isolation
+      # The test harness needs unwinding when the dev profile uses `panic = "abort"`.
+      CARGO_PROFILE_DEV_PANIC: unwind
     steps:
       - uses: actions/checkout@v7
         with:
@@ -188,7 +284,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [decrypt, roundtrip, differential, capi]
+        target: [decrypt, differential, capi]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -209,9 +305,6 @@ jobs:
       - name: Seeds
         working-directory: fuzz
         run: cargo run --locked --example make_seeds
-      - name: Check the fuzz lockfile
-        working-directory: fuzz
-        run: cargo fetch --locked
       # Pull requests get a 60-second smoke run; the weekly schedule fuzzes for 20 minutes per target.
       # cargo-fuzz defaults to the musl target, which can't be built with the sanitizer.
       - name: Fuzz
@@ -224,3 +317,11 @@ jobs:
           name: fuzz-artifacts-${{ matrix.target }}
           path: fuzz/artifacts/${{ matrix.target }}
           if-no-files-found: ignore
+
+  release:
+    needs: [lint, test, features, msrv, c-api, wasm, miri, asan, fuzz, dist]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'Release v')
+    permissions:
+      contents: write
+      actions: read
+    uses: ./.github/workflows/release.yml

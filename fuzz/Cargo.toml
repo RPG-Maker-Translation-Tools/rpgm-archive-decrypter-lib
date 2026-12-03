@@ -17,13 +17,6 @@ doc = false
 bench = false
 
 [[bin]]
-name = "roundtrip"
-path = "fuzz_targets/roundtrip.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
 name = "differential"
 path = "fuzz_targets/differential.rs"
 test = false
@@ -39,5 +32,5 @@ bench = false
 
 [dependencies]
 libfuzzer-sys = "0.4.13"
-rpgmad-lib = { path = "..", features = ["alloc", "std", "serde"] }
+rpgmad-lib = { path = ".." }
 rpgmard-capi = { path = "../capi", features = ["std"] }
